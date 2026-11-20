@@ -47,8 +47,17 @@ def dtype(text):
 
 
 class Datapath:
-    def __init__(self, mapping):
+    def __init__(self, mapping, input_signals=None):
         self.mapping = mapping
+        self.input_signals = (
+            input_signals
+            if input_signals is not None
+            else {
+                mapping[field]: f"cmd_payload_inputs_{port}"
+                for port, field in enumerate(("rs1", "rs2"))
+                if mapping[field] is not None
+            }
+        )
         self.names = {}
         self.lines = []
         self.result = None
@@ -72,9 +81,8 @@ class Datapath:
             if node.reg_class != "gpr" or len(node.children) != 1 or not isinstance(node.children[0], Ref):
                 raise ValueError("Unsupported register read")
             operand = node.children[0].name
-            for port, field in enumerate(("rs1", "rs2")):
-                if self.mapping[field] == operand:
-                    return f"cmd_payload_inputs_{port}"
+            if operand in self.input_signals:
+                return self.input_signals[operand]
             raise ValueError(f"Register is not a mapped CFU input: {operand}")
         if isinstance(node, Cast):
             value = self.expression(node.children[0])
@@ -191,10 +199,12 @@ class PipelineDatapath(Datapath):
     and values on shorter parallel paths. Register types preserve signedness.
     """
 
-    def __init__(self, mapping, config):
-        super().__init__(mapping)
+    def __init__(self, mapping, config, input_signals=None):
+        super().__init__(mapping, input_signals)
         self.config = config
         self.signals = {f"cmd_payload_inputs_{i}": (0, 0, "unsigned<32>") for i in range(2)}
+        self.signals.update({name: (0, 0, "unsigned<32>") for name in self.input_signals.values()})
+        self.signal_pattern = r"\b(?:v[0-9]+|" + "|".join(re.escape(name) for name in sorted(self.signals)) + r")\b"
         self.delays = {}
         self.registers = []
         self.operation = None
@@ -222,7 +232,7 @@ class PipelineDatapath(Datapath):
         return name
 
     def wire(self, expression, type_name):
-        dependencies = sorted(set(re.findall(r"\b(?:v[0-9]+|cmd_payload_inputs_[01])\b", expression)))
+        dependencies = sorted(set(re.findall(self.signal_pattern, expression)))
         stage = max((self.signals[name][0] for name in dependencies), default=0)
         arrival = max((self.signals[name][1] for name in dependencies if self.signals[name][0] == stage), default=0)
         weight = 0
@@ -246,9 +256,7 @@ class PipelineDatapath(Datapath):
                 }
             )
         replacements = {name: self.delay(name, stage) for name in dependencies}
-        expression = re.sub(
-            r"\b(?:v[0-9]+|cmd_payload_inputs_[01])\b", lambda match: replacements[match[0]], expression
-        )
+        expression = re.sub(self.signal_pattern, lambda match: replacements[match[0]], expression)
         name = super().wire(expression, type_name)
         self.signals[name] = (stage, arrival + weight, type_name)
         return name
