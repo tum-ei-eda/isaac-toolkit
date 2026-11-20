@@ -140,7 +140,172 @@ class Datapath:
         return "\n".join(self.lines), self.result
 
 
-def generate(index, manifest, output, set_name="XIsaac"):
+# These are relative combinational costs, not clock-cycle latencies.
+OPERATIONS = {
+    "ADD",
+    "ADDI",
+    "SUB",
+    "MUL",
+    "AND",
+    "ANDI",
+    "OR",
+    "ORI",
+    "XOR",
+    "XORI",
+    "SLL",
+    "SLLI",
+    "SRL",
+    "SRLI",
+    "SRA",
+    "SRAI",
+}
+
+
+def pipeline_settings(path):
+    """Validate the explicit opt-in configuration before producing any RTL."""
+    if path is None:
+        return None
+    data = yaml.safe_load(Path(path).read_text())
+    if not isinstance(data, dict) or set(data) != {"pipeline"}:
+        raise ValueError("Expected a pipeline configuration mapping")
+    config = data["pipeline"]
+    if not isinstance(config, dict) or set(config) - {"stage_budget", "default_weight", "weights"}:
+        raise ValueError("Unknown pipeline configuration fields")
+    config = {"default_weight": 1, "weights": {}, **config}
+    for key in ("stage_budget", "default_weight"):
+        if type(config.get(key)) is not int or config[key] < 1:
+            raise ValueError(f"{key} must be a positive integer")
+    if not isinstance(config["weights"], dict):
+        raise ValueError("weights must be an operation-to-weight mapping")
+    for operation, weight in config["weights"].items():
+        if operation not in OPERATIONS or type(weight) is not int or weight < 1:
+            raise ValueError(f"Invalid pipeline operation/weight: {operation}: {weight}")
+    return config
+
+
+class PipelineDatapath(Datapath):
+    """Place cuts between instruction operations; casts/aliases carry no cost.
+
+    Every signal records its stage and weighted arrival within that stage.
+    Live values are delayed to the consumer's stage, including original inputs
+    and values on shorter parallel paths. Register types preserve signedness.
+    """
+
+    def __init__(self, mapping, config):
+        super().__init__(mapping)
+        self.config = config
+        self.signals = {f"cmd_payload_inputs_{i}": (0, 0, "unsigned<32>") for i in range(2)}
+        self.delays = {}
+        self.registers = []
+        self.operation = None
+        self.schedule = []
+
+    def expression(self, node):
+        previous = self.operation
+        self.operation = node if isinstance(node, Operation) else None
+        try:
+            return super().expression(node)
+        finally:
+            self.operation = previous
+
+    def delay(self, name, stage):
+        source_stage, _, type_name = self.signals[name]
+        for next_stage in range(source_stage + 1, stage + 1):
+            key = (name, next_stage)
+            if key not in self.delays:
+                delayed = f"p{len(self.registers)}"
+                width, signed = dtype(type_name)
+                self.registers.append((delayed, name, width, signed))
+                self.signals[delayed] = (next_stage, 0, type_name)
+                self.delays[key] = delayed
+            name = self.delays[key]
+        return name
+
+    def wire(self, expression, type_name):
+        dependencies = sorted(set(re.findall(r"\b(?:v[0-9]+|cmd_payload_inputs_[01])\b", expression)))
+        stage = max((self.signals[name][0] for name in dependencies), default=0)
+        arrival = max((self.signals[name][1] for name in dependencies if self.signals[name][0] == stage), default=0)
+        weight = 0
+        if self.operation is not None:
+            weight = self.config["weights"].get(self.operation.name, self.config["default_weight"])
+            if weight > self.config["stage_budget"]:
+                raise ValueError(
+                    f"{self.operation.name} weight {weight} exceeds stage budget; "
+                    "internal operator pipelining is unsupported"
+                )
+            if arrival + weight > self.config["stage_budget"]:
+                stage += 1
+                arrival = 0
+            self.schedule.append(
+                {
+                    "operation": self.operation.name,
+                    "node_id": self.operation.node_id,
+                    "stage": stage,
+                    "weight": weight,
+                    "arrival_weight": arrival + weight,
+                }
+            )
+        replacements = {name: self.delay(name, stage) for name in dependencies}
+        expression = re.sub(
+            r"\b(?:v[0-9]+|cmd_payload_inputs_[01])\b", lambda match: replacements[match[0]], expression
+        )
+        name = super().wire(expression, type_name)
+        self.signals[name] = (stage, arrival + weight, type_name)
+        return name
+
+    def finish(self, last_stage):
+        result = self.delay(self.result, last_stage)
+        declarations, updates = [], []
+        for name, source, width, signed in self.registers:
+            declarations.append(f"  reg {'signed ' if signed else ''}[{width-1}:0] {name};")
+            updates.append(f"    {name} <= {source};")
+        # Free-running internal registers carry successive samples. The single
+        # in-flight controller selects exactly the accepted sample's response.
+        body = "\n".join(declarations + self.lines)
+        if updates:
+            body += "\n  always @(posedge clk) begin\n" + "\n".join(updates) + "\n  end"
+        return body, result
+
+
+def pipeline_controller(latency):
+    if latency == 1:
+        return None
+    return f"""
+  reg busy;
+  reg [9:0] active_function;
+  reg [{max(1, (latency - 1).bit_length()) - 1}:0] remaining;
+  wire [9:0] selected_function = busy ? active_function : cmd_payload_function_id;
+  assign cmd_ready = !reset && !busy && (!rsp_valid || rsp_ready);
+  always @(posedge clk) begin
+    if (reset) begin
+      busy <= 1'b0;
+      remaining <= 0;
+      active_function <= 0;
+      rsp_valid <= 1'b0;
+      rsp_payload_outputs_0 <= 0;
+    end else begin
+      if (rsp_valid && rsp_ready) rsp_valid <= 1'b0;
+      if (cmd_valid && cmd_ready) begin
+        active_function <= cmd_payload_function_id;
+        remaining <= {latency - 1};
+        busy <= 1'b1;
+      end else if (busy) begin
+        if (remaining == 1) begin
+          busy <= 1'b0;
+          remaining <= 0;
+          rsp_valid <= 1'b1;
+          rsp_payload_outputs_0 <= selected_result;
+        end else remaining <= remaining - 1'b1;
+      end
+    end
+  end
+endmodule
+"""
+
+
+def generate(index, manifest, output, set_name="XIsaac", pipeline_config=None):
+    config = pipeline_settings(pipeline_config)
+    datapaths = []
     ledger = CFUEncoder(manifest, allow_new=False).data["instructions"]
     declarations, cases, records = [], [], {}
     candidates = yaml.safe_load(index.read_text())["candidates"]
@@ -160,7 +325,9 @@ def generate(index, manifest, output, set_name="XIsaac"):
         tree_path = Path(artifacts["tree"])
         with tree_path.open("rb") as handle:
             tree = pickle.load(handle)
-        body, result = Datapath(entry["operands"]).lower(tree)
+        datapath = Datapath(entry["operands"]) if config is None else PipelineDatapath(entry["operands"], config)
+        body, result = datapath.lower(tree)
+        datapaths.append((key, datapath))
         declarations.append(
             f"  // {key}\n  if (1) begin : op{number}\n{body}\n" f"    assign results[{number}] = {result};\n  end"
         )
@@ -170,6 +337,19 @@ def generate(index, manifest, output, set_name="XIsaac"):
             "tree_sha256": hashlib.sha256(tree_path.read_bytes()).hexdigest(),
             "source_sha256": entry["source_sha256"],
         }
+    latency = 1
+    if config is not None:
+        last_stage = max(datapath.signals[datapath.result][0] for _, datapath in datapaths)
+        latency = last_stage + 1
+        declarations = []
+        for number, (key, datapath) in enumerate(datapaths):
+            body, result = datapath.finish(last_stage)
+            declarations.append(
+                f"  // {key}\n  if (1) begin : op{number}\n{body}\n" f"    assign results[{number}] = {result};\n  end"
+            )
+            records[key]["pipeline_operations"] = datapath.schedule
+            records[key]["pipeline_register_bits"] = sum(reg[2] for reg in datapath.registers)
+            records[key]["response_latency_cycles"] = latency
     rtl = """// Generated ISAAC CFU: one registered response slot, pure RV32 datapaths.
 `timescale 1ns/1ps
 module Cfu (
@@ -201,16 +381,26 @@ module Cfu (
   end
 endmodule
 """
+    if latency > 1:
+        rtl = rtl[: rtl.index("  assign cmd_ready =")] + pipeline_controller(latency)
+        rtl = rtl.replace("case (cmd_payload_function_id)", "case (selected_function)")
     output.mkdir(parents=True, exist_ok=True)
     (output / "cfu.sv").write_text(rtl)
     report = {
         "instructions": records,
-        "response_latency_cycles": 1,
+        "response_latency_cycles": latency,
         "response_capacity": 1,
         "unknown_function_result": 0,
         "rtl_sha256": hashlib.sha256(rtl.encode()).hexdigest(),
         "verification": "not yet verified",
     }
+    if config is not None:
+        report["pipeline"] = {
+            **config,
+            "mode": "single_in_flight",
+            "initiation_interval_cycles": latency,
+            "register_bits": sum(records[key]["pipeline_register_bits"] for key in records),
+        }
     (output / "cfu_rtl.json").write_text(json.dumps(report, indent=2) + "\n")
     return report
 
@@ -221,5 +411,6 @@ if __name__ == "__main__":
     parser.add_argument("--manifest", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--set-name", default="XIsaac")
+    parser.add_argument("--pipeline-config", type=Path, help="Opt-in weighted instruction-boundary pipeline YAML")
     args = parser.parse_args()
-    generate(args.index, args.manifest, args.output, args.set_name)
+    generate(args.index, args.manifest, args.output, args.set_name, args.pipeline_config)
