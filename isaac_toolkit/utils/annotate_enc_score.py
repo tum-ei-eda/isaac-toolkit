@@ -18,6 +18,7 @@
 #
 import sys
 import argparse
+import math
 
 import pandas as pd
 import yaml
@@ -41,6 +42,8 @@ def annotate_enc_score(index, enc_score_csv, output=None, inplace=False):
         assert len(instr_row) == 1
         enc_score = float(instr_row["enc_score"].iloc[0])
         enc_weight = float(instr_row["weight"].iloc[0])
+        if candidate["properties"].get("EncodingPolicy") == "cfu_sequence" and not math.isclose(enc_weight, 2 / 1024):
+            raise ValueError("Sequence encoding scores must reserve two function IDs")
         metrics = candidate.get("metrics", {})
         # print("metrics", metrics)
         metrics["enc_weight"] = enc_weight

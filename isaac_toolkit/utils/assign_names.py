@@ -22,6 +22,8 @@ import argparse
 import pandas as pd
 import yaml
 
+from isaac_toolkit.eval.ise.cost import instructions_per_invocation
+
 
 def assign_names(index, output=None, inplace=False, prefix="CUSTOM", csv=None, pkl=None):
 
@@ -41,7 +43,13 @@ def assign_names(index, output=None, inplace=False, prefix="CUSTOM", csv=None, p
         properties["InstrName"] = new_name
         candidate["properties"] = properties
         num_fused_instrs = properties["#Instrs"]
-        new_data = {"instr": new_name, "instr_lower": new_name.lower(), "idx": i, "num_fused_instrs": num_fused_instrs}
+        new_data = {
+            "instr": new_name,
+            "instr_lower": new_name.lower(),
+            "idx": i,
+            "num_fused_instrs": num_fused_instrs,
+            "instructions_per_invocation": instructions_per_invocation(properties),
+        }
         names_data.append(new_data)
 
     names_df = pd.DataFrame(names_data)

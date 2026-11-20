@@ -34,6 +34,9 @@ def load_candidates(index, set_name):
     for candidate in candidates:
         props, artifacts = candidate["properties"], candidate["artifacts"]
         validate_candidate(props, max_inputs=4)
+        from isaac_toolkit.eval.ise.cost import instructions_per_invocation
+
+        instructions_per_invocation(props)
         inputs = [name for name, direction in zip(props["OperandNames"], props["OperandDirs"]) if direction == "IN"]
         outputs = [name for name, direction in zip(props["OperandNames"], props["OperandDirs"]) if direction == "OUT"]
         if props.get("EncodingPolicy") != "cfu_sequence" or len(inputs) not in (3, 4):
@@ -108,6 +111,30 @@ def allocate(records, manifest, allow_new):
             data["operations"][key] = entry
             used.update(available[:2])
     return data
+
+
+def physical_instructions(manifest):
+    entries = allocate({}, manifest, allow_new=False)["operations"]
+    physical = {}
+    for name, entry in entries.items():
+        logical = name.rsplit(".", 1)[-1]
+        for phase in ("prepare", "execute"):
+            function_id = entry[phase + "_id"]
+            mask = 0xFE00707F
+            if phase == "prepare":
+                mask |= 0x00000F80
+            elif len(entry["inputs"]) == 3:
+                mask |= 0x01F00000
+            physical[name + "." + phase] = {
+                "function_id": function_id,
+                "code": encoding(function_id),
+                "mask": mask,
+                "trace_name": logical + (".prepare" if phase == "prepare" else ""),
+                "phase": phase,
+                "logical_operation": logical,
+                "instructions_per_invocation": 2,
+            }
+    return physical
 
 
 def header(records, entries):
@@ -226,6 +253,7 @@ module Cfu (
             **entry,
             "prepare_code": encoding(prep),
             "execute_code": encoding(execute),
+            "instructions_per_invocation": 2,
             "prepare_latency_cycles": 1,
             "execute_latency_cycles": latency,
             "execute_unused_rs2_zero": len(entry["inputs"]) == 3,
@@ -287,6 +315,13 @@ endmodule
     (output / "cfu.sv").write_text(rtl)
     (output / "cfu_sequences.h").write_text(header(records, entries))
     (output / "cfu_sequence_manifest.json").write_text(json.dumps(ledger, indent=2, sort_keys=True) + "\n")
+    from isaac_toolkit.eval.ise.cost import execution_cost
+
+    annotated = yaml.safe_load(Path(index).read_text())
+    for candidate in annotated["candidates"]:
+        candidate["properties"]["InstructionsPerInvocation"] = 2
+        candidate.setdefault("metrics", {}).update(execution_cost(candidate["properties"]))
+    (output / "sequence_index.yml").write_text(yaml.safe_dump(annotated))
     report = {
         "operations": metadata,
         "protocol": "prepare_execute_v1",

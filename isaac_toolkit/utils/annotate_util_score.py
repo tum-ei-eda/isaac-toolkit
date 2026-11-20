@@ -21,6 +21,8 @@ import argparse
 import pandas as pd
 import yaml
 
+from isaac_toolkit.eval.ise.cost import execution_cost
+
 
 def annotate_util_score(index, util_score_csv, output=None, inplace=False, in_prefix="", out_prefix=""):
     with open(index, "r") as f:
@@ -38,8 +40,13 @@ def annotate_util_score(index, util_score_csv, output=None, inplace=False, in_pr
         instr_row = scores_df[scores_df["instr"] == name]
         # print("instr_row", instr_row)
         assert len(instr_row) == 1
+        if candidate["properties"].get("EncodingPolicy") == "cfu_sequence":
+            if "instructions_per_invocation" not in instr_row or instr_row["instructions_per_invocation"].iloc[0] != 2:
+                raise ValueError("Sequence scores require a report accounting for both emitted instructions")
         util_score = float(instr_row[f"{in_prefix}util_score"].iloc[0])
         metrics = candidate.get("metrics", {})
+        metrics.update(execution_cost(candidate["properties"]))
+        metrics["util_metric_basis"] = "instruction_count_estimate"
         # print("metrics", metrics)
         metrics[f"{out_prefix}util_score"] = util_score
         # print("metrics2", metrics)

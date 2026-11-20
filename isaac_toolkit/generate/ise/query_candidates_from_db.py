@@ -140,11 +140,9 @@ def get_update_nodes_query(maxmiso_idx, maxmiso_nodes, factor=1, **scope):
     )
     for key, value in scope.items():
         terms.append(f"n.{properties[key]} = {json.dumps(value)}")
-    return Query(
-        f"""MATCH (n:INSTR) WHERE {' AND '.join(terms)}
+    return Query(f"""MATCH (n:INSTR) WHERE {' AND '.join(terms)}
         SET n.maxmiso_idx = {maxmiso_idx}, n.maxmiso_factor = {factor}, n.maxmiso_size = {len(maxmiso_nodes)}
-        RETURN count(n) AS updated"""
-    )
+        RETURN count(n) AS updated""")
 
 
 def update_partition(session, query, expected):
@@ -582,6 +580,13 @@ def query_candidates_from_db(
         for i, candidate in enumerate(combined_index_data["candidates"])
     }
     names_df["num_fused_instrs"] = names_df["instr"].apply(lambda x: name2num_fused_instrs[x])
+    from isaac_toolkit.eval.ise.cost import instructions_per_invocation
+
+    name2cost = {
+        candidate["properties"]["InstrName"]: instructions_per_invocation(candidate["properties"])
+        for candidate in combined_index_data["candidates"]
+    }
+    names_df["instructions_per_invocation"] = names_df["instr"].map(name2cost)
     # logger.debug("names_df", names_df)
     # input(">>>")
     attrs = {}

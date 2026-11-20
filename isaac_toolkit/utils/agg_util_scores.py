@@ -33,7 +33,16 @@ def agg_util_scores(util_score_csv, output=None):
     df = pd.concat(dfs)
     # print("df", df)
 
+    cost = None
+    if "instructions_per_invocation" in df:
+        costs = df.groupby("instr")["instructions_per_invocation"]
+        if (costs.nunique() > 1).any():
+            raise ValueError("Cannot aggregate conflicting sequence instruction costs")
+        cost = costs.first()
+        df = df.drop(columns=["instructions_per_invocation"])
     df = df.groupby("instr").sum().reset_index()
+    if cost is not None:
+        df["instructions_per_invocation"] = df["instr"].map(cost)
     # df = df.sort_values("util_score", ascending=False)
     df = df.sort_values("dynamic_util_score", ascending=False)
     # print("df", df)
