@@ -11,4 +11,6 @@ isaac\_toolkit.generate.hardware
    :recursive:
 
    cfu
+   cfu_sequence
+   cfu_timing
    hls

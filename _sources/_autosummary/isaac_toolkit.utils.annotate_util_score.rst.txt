@@ -9,6 +9,7 @@ isaac\_toolkit.utils.annotate\_util\_score
    .. autosummary::
    
       annotate_util_score
+      execution_cost
       get_parser
       handle
       main

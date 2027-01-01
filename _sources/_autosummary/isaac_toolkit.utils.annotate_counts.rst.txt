@@ -9,6 +9,7 @@ isaac\_toolkit.utils.annotate\_counts
    .. autosummary::
    
       annotate_counts
+      execution_cost
       get_parser
       handle
       main

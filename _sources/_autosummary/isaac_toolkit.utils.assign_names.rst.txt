@@ -11,5 +11,6 @@ isaac\_toolkit.utils.assign\_names
       assign_names
       get_parser
       handle
+      instructions_per_invocation
       main
    
