@@ -671,7 +671,7 @@ def handle(args):
         scale_iso_weight=args.scale_iso_weight,
         sort_by=args.sort_by,
         topk=args.topk,
-        partition_with_maxmiso=args.partition_with_maxmiso,
+        partition_with_maxmiso=False if os.getenv("ISAAC_DIRECT_CYPHER") == "1" else args.partition_with_maxmiso,
         encoding_policy=args.encoding_policy,
     )
     sess.save()
