@@ -16,6 +16,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 #
+import re
 import sys
 import argparse
 from pathlib import Path
@@ -34,10 +35,40 @@ from isaac_toolkit.utils.bb_identity import file_digest
 logger = get_logger()
 
 
-def parse_elf(elf_path):
+def custom_encodings(dump):
+    """Only trust custom mnemonics at the same address with identical ELF bytes."""
+    words = {}
+    if dump is not None:
+        with open(dump) as stream:
+            for line in stream:
+                match = re.match(r"^\s*([0-9a-f]+):\s+([0-9a-f]{8})\s+custom[0-9]+\b", line, re.I)
+                if match:
+                    addr, word = (int(field, 16) for field in match.groups())
+                    if word & 0x7f in (0x0b, 0x2b, 0x5b, 0x7b):
+                        words[addr] = word.to_bytes(4, "little")
+    return words
+
+
+def count_instructions(disassembler, code, start, custom):
+    offset = count = 0
+    while offset < len(code):
+        for insn in disassembler.disasm(code[offset:], start + offset):
+            offset += insn.size
+            count += 1
+        if offset == len(code):
+            break
+        if custom.get(start + offset) != code[offset:offset + 4]:
+            return None
+        offset += 4
+        count += 1
+    return count
+
+
+def parse_elf(elf_path, custom_dump=None):
     """Read fixed BB IDs from linked RISC-V ELFs produced by LLVM 19–22."""
     from isaac_toolkit.utils.llvm_bb_addr_map import decode_bb_addr_map
 
+    custom = custom_encodings(custom_dump)
     with open(elf_path, "rb") as stream:
         elf = ELFFile(stream)
         if elf["e_type"] == "ET_REL":
@@ -87,15 +118,15 @@ def parse_elf(elf_path):
                         sec = containing[0]
                         offset = start - sec["sh_addr"]
                         code = code_bytes[id(sec)][offset:offset + size]
-                        instructions = list(disassembler.disasm(code, start))
-                        if sum(insn.size for insn in instructions) != size:
+                        count = count_instructions(disassembler, code, start, custom)
+                        if count is None:
                             raise ValueError(f"Cannot fully disassemble BB {bb_id} of {name}; instruction counts are not trustworthy")
-                        blocks[str(bb_id)] = (start, end, size, len(instructions))
+                        blocks[str(bb_id)] = (start, end, size, count)
                 result[name] = blocks
         return result
 
 
-def analyze_llvm_bbs(sess: Session, force: bool = False):
+def analyze_llvm_bbs(sess: Session, force: bool = False, custom_dump=None):
     logger.info("Analyzing LLVM BBs...")
     artifacts = sess.artifacts
     # print("artifacts", artifacts)
@@ -115,7 +146,7 @@ def analyze_llvm_bbs(sess: Session, force: bool = False):
     #     # trace_pc2bb_df = None
 
     elf_hash = file_digest(elf_artifact.path)
-    llvm_bbs = parse_elf(elf_artifact.path)
+    llvm_bbs = parse_elf(elf_artifact.path, custom_dump=custom_dump)
     if file_digest(elf_artifact.path) != elf_hash:
         raise ValueError("ELF changed during BB analysis")
     # print("llvm_bbs", llvm_bbs)
@@ -241,7 +272,7 @@ def handle(args):
     assert session_dir.is_dir(), f"Session dir does not exist: {session_dir}"
     sess = Session.from_dir(session_dir)
     set_log_level(console_level=args.log, file_level=args.log)
-    analyze_llvm_bbs(sess, force=args.force)
+    analyze_llvm_bbs(sess, force=args.force, custom_dump=args.custom_dump)
     sess.save()
 
 
@@ -254,7 +285,7 @@ def get_parser():
     )  # TODO: move to defaults
     parser.add_argument("--session", "--sess", "-s", type=str, required=True)
     parser.add_argument("--force", "-f", action="store_true")
-    # TODO: allow overriding memgraph config?
+    parser.add_argument("--custom-dump", type=Path, help="Matching Seal5 llvm-objdump disassembly for custom instructions")
     return parser
 
 
