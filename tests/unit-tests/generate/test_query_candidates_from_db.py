@@ -176,3 +176,49 @@ def test_stage_coverage_skip_is_scoped_to_compilation(tmp_path, monkeypatch, rec
     with pytest.raises(RuntimeError, match="stop at first lookup"):
         module.query_candidates_from_db(sess, workdir=tmp_path, label="demo", stage=32)
     assert resolve.call_args.args[3] == first_id
+
+
+@pytest.mark.parametrize('scale,expected', [('auto', [0.1, 0.025]), (0.25, [0.05, 0.05]), (None, [0.2, 0.2])])
+@pytest.mark.parametrize('order', [(0, 1), (1, 0)])
+def test_weight_and_auto_nodes_are_local_to_each_choice(tmp_path, monkeypatch, scale, expected, order):
+    weights = [0.5, 0.125]
+    choices = SimpleNamespace(df=pd.DataFrame([
+        dict(func_name='f', bb_name=f'%bb.{i}', rel_weight=weights[i], num_instrs=20) for i in order
+    ]))
+    monkeypatch.setattr(module, 'filter_artifacts', lambda *args: [choices])
+    context = dict(module_name='module', stage=8, compilation_id='receipt')
+    graph = nx.DiGraph()
+    for i in order:
+        graph.add_node(i, properties=dict(func_name='f', session='s', bb_id=i, **context))
+    monkeypatch.setattr(module, 'memgraph_to_nx', lambda result: graph)
+    monkeypatch.setattr(module, 'verified_imports', lambda *a: [])
+    monkeypatch.setattr(module, 'verify_graph_receipts', lambda *a: None)
+    monkeypatch.setattr(module, 'context_for_choice', lambda *a: context)
+    monkeypatch.setattr(module, 'resolve_block', lambda *a: dict(mir_name='%bb.7'))
+    monkeypatch.setenv('MEMGRAPH_HOST', '127.0.0.1')
+    monkeypatch.setenv('MEMGRAPH_PORT', '28763')
+    monkeypatch.setattr(module.GraphDatabase, 'driver', lambda *args, **kwargs: MagicMock())
+    seen = []
+
+    class CapturedBoth(Exception):
+        pass
+
+    def capture(args, check):
+        def option(key):
+            return args[args.index(key) + 1]
+        i = int(option('--basic-block').split('.')[-1])
+        seen.append(i)
+        assert float(option('--min-iso-weight')) == pytest.approx(expected[i])
+        assert int(option('--min-nodes')) == round(expected[i] * 20 / weights[i])
+        if len(seen) == 2:
+            raise CapturedBoth
+        (option('--output-dir') / 'query_metrics.csv').write_text('num_rows,num_nodes,num_edges\n0,0,0\n')
+
+    monkeypatch.setattr(module.subprocess, 'run', capture)
+    sess = SimpleNamespace(artifacts=[], config=SimpleNamespace(memgraph=None))
+    with pytest.raises(CapturedBoth):
+        module.query_candidates_from_db(
+            sess, workdir=tmp_path, label='s', partition_with_maxmiso=False, min_iso_weight=0.2,
+            scale_iso_weight=scale, MIN_NODES='auto', MAX_NODES=100,
+        )
+    assert seen == list(order)

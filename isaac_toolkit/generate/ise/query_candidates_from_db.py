@@ -434,17 +434,12 @@ def query_candidates_from_db(
         index_files.append(index_file)
         # TODO: to not hardcode this, call directly via python
 
-        if scale_iso_weight is not None:
-            if isinstance(scale_iso_weight, str):
-                assert scale_iso_weight == "auto"
-                scale_iso_weight = rel_weight
-            assert isinstance(scale_iso_weight, float)
-            assert scale_iso_weight > 0
-
-            if min_iso_weight is not None:
-                min_iso_weight *= scale_iso_weight
-                # TODO: div by ?
-                min_iso_weight = min(max(0.0, min_iso_weight), 1.0)
+        # Always derive this choice's cutoff from the original caller settings.
+        block_min_iso_weight = min_iso_weight
+        if scale_iso_weight is not None and min_iso_weight is not None:
+            scale = rel_weight if scale_iso_weight == "auto" else scale_iso_weight
+            assert isinstance(scale, float) and scale > 0
+            block_min_iso_weight = min(max(0.0, min_iso_weight * scale), 1.0)
 
         # dynamically determine min_nodes
         min_nodes = MIN_NODES
@@ -455,8 +450,8 @@ def query_candidates_from_db(
             weight_per_instr = rel_weight / num_instrs
             assert weight_per_instr > 0.0
             min_nodes = None
-            if min_iso_weight is not None:
-                required_instrs = min_iso_weight / weight_per_instr
+            if block_min_iso_weight is not None:
+                required_instrs = block_min_iso_weight / weight_per_instr
                 # TODO: div by 2 to consider ISOs
                 required_instrs = int(required_instrs + 0.5)  # TODO: round?
                 required_instrs = max(1, required_instrs)
@@ -508,7 +503,7 @@ def query_candidates_from_db(
             *(["--min-path-length", str(MIN_PATH_LENGTH)] if MIN_PATH_LENGTH is not None else []),
             *(["--max-path-length", str(MAX_PATH_LENGTH)] if MAX_PATH_LENGTH is not None else []),
             *(["--max-path-width", str(MAX_PATH_WIDTH)] if MAX_PATH_WIDTH is not None else []),
-            *(["--min-iso-weight", str(min_iso_weight)] if min_iso_weight is not None else []),
+            *(["--min-iso-weight", str(block_min_iso_weight)] if block_min_iso_weight is not None else []),
             *(["--instr-predicates", str(INSTR_PREDICATES)] if INSTR_PREDICATES is not None else []),
             *(["--ignore-names", _csv_option(IGNORE_NAMES)] if IGNORE_NAMES is not None else []),
             *(["--ignore-op-types", _csv_option(IGNORE_OP_TYPES)] if IGNORE_OP_TYPES is not None else []),
