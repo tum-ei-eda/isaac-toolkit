@@ -14,6 +14,7 @@ isaac\_toolkit.generate.ise.choose\_bbs
       get_logger
       get_parser
       handle
+      linked_sources
       lookup_files
       main
       set_log_level

@@ -9,6 +9,8 @@ isaac\_toolkit.analysis.static.llvm\_bbs
    .. autosummary::
    
       analyze_llvm_bbs
+      count_instructions
+      custom_encodings
       file_digest
       filter_artifacts
       get_logger

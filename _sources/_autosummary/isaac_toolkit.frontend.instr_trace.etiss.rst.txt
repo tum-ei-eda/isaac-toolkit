@@ -15,6 +15,7 @@ isaac\_toolkit.frontend.instr\_trace.etiss
       main
       parse_instr_trace
       process_etiss_trace_df
+      process_repeated_etiss_trace_df
       set_log_level
    
    .. rubric:: Classes

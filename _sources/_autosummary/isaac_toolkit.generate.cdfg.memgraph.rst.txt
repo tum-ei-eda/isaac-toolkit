@@ -9,17 +9,21 @@ isaac\_toolkit.generate.cdfg.memgraph
    .. autosummary::
    
       command_source
+      compile_directory
       elf_digest
       file_digest
       filter_artifacts
       generate_memgraph_cdfg_via_compile_commands
-      get_command_for_file
       get_logger
       get_parser
       graph_receipt
       handle
+      linked_sources
       main
+      read_lineage
+      recover_blocks
       require_bb_tables
+      resolve_choice_source
       set_log_level
    
    .. rubric:: Classes
