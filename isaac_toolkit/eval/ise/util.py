@@ -26,6 +26,8 @@ from isaac_toolkit.session import Session
 from isaac_toolkit.session.artifact import TableArtifact, filter_artifacts, ArtifactFlag
 from isaac_toolkit.logging import get_logger, set_log_level
 
+from isaac_toolkit.eval.ise.cost import with_instruction_cost, logical_histogram
+
 logger = get_logger()
 
 
@@ -51,8 +53,13 @@ def check_util(
     )
     assert len(ise_instrs_artifacts) == 1
     ise_instrs_artifact = ise_instrs_artifacts[0]
-    ise_instrs_df = ise_instrs_artifact.df
-    ise_instr_names = ise_instrs_df["instr_lower"].values
+    ise_instrs_df = with_instruction_cost(ise_instrs_artifact.df)
+    ise_instr_names = list(ise_instrs_df["instr_lower"].values)
+    physical_ise_names = ise_instr_names + [
+        row["instr_lower"] + ".prepare"
+        for _, row in ise_instrs_df.iterrows()
+        if row["instructions_per_invocation"] == 2
+    ]
     # print("ise_instr_names", ise_instr_names)
 
     # static counts
@@ -61,7 +68,7 @@ def check_util(
     disass_hist_artifact = disass_hist_artifacts[0]
     disass_hist_df = disass_hist_artifact.df
     # print("disass_hist_df", disass_hist_df)
-    disass_hist_custom_df = disass_hist_df[disass_hist_df["instr"].apply(lambda x: x.lower() in ise_instr_names)]
+    disass_hist_custom_df = logical_histogram(ise_instrs_df, disass_hist_df, require_complete=False)
     # print("disass_hist_custom_df", disass_hist_custom_df)
     total_disass_instrs = disass_hist_df["count"].sum()
 
@@ -87,7 +94,7 @@ def check_util(
     instrs_hist_artifact = instrs_hist_artifacts[0]
     instrs_hist_df = instrs_hist_artifact.df
     # print("instrs_hist_df", instrs_hist_df)
-    instrs_hist_custom_df = instrs_hist_df[instrs_hist_df["instr"].apply(lambda x: x.lower() in ise_instr_names)]
+    instrs_hist_custom_df = logical_histogram(ise_instrs_df, instrs_hist_df)
     # print("instrs_hist_custom_df", instrs_hist_custom_df)
     total_instrs = instrs_hist_df["count"].sum()
 
@@ -108,16 +115,18 @@ def check_util(
 
     # combine
     # TODO: move counts to counts.py?
-    merged_disass_hist_custom_df["estimated_reduction"] = merged_disass_hist_custom_df["count"] * (
-        merged_disass_hist_custom_df["num_fused_instrs"] - 1
-    )
+    merged_disass_hist_custom_df["estimated_reduction"] = (
+        merged_disass_hist_custom_df["count"] * (merged_disass_hist_custom_df["num_fused_instrs"])
+        - merged_disass_hist_custom_df["emitted_instruction_count"]
+    )  # includes preparation
+
     # TODO: consider instruction size to get memory footprints?
     estimated_total_disass_reduction = merged_disass_hist_custom_df["estimated_reduction"].sum()
     estimated_total_disass_without_ise = total_disass_instrs + estimated_total_disass_reduction
     rel_custom_count = merged_disass_hist_custom_df["rel_count"].sum()
-    merged_disass_hist_custom_df["estimated_reduction_rel_scaled"] = (
-        merged_disass_hist_custom_df["estimated_reduction"] / estimated_total_disass_reduction
-    )
+    merged_disass_hist_custom_df["estimated_reduction_rel_scaled"] = merged_disass_hist_custom_df[
+        "estimated_reduction"
+    ] / (estimated_total_disass_reduction if estimated_total_disass_reduction != 0 else 1)
     merged_disass_hist_custom_df["estimated_reduction_rel"] = (
         merged_disass_hist_custom_df["estimated_reduction"] / estimated_total_disass_without_ise
     )
@@ -140,6 +149,8 @@ def check_util(
                 [
                     "instr",
                     "count",
+                    "instructions_per_invocation",
+                    "emitted_instruction_count",
                     "rel_count",
                     "estimated_reduction",
                     "estimated_reduction_rel_scaled",
@@ -150,15 +161,17 @@ def check_util(
     )
     merged_disass_hist_custom_df["used"] = merged_disass_hist_custom_df["count"] > 0
 
-    merged_instrs_hist_custom_df["estimated_reduction"] = merged_instrs_hist_custom_df["count"] * (
-        merged_instrs_hist_custom_df["num_fused_instrs"] - 1
+    merged_instrs_hist_custom_df["estimated_reduction"] = (
+        merged_instrs_hist_custom_df["count"] * (merged_instrs_hist_custom_df["num_fused_instrs"])
+        - merged_instrs_hist_custom_df["emitted_instruction_count"]
     )
+
     estimated_total_reduction = merged_instrs_hist_custom_df["estimated_reduction"].sum()
     estimated_total_instrs_without_ise = total_instrs + estimated_total_reduction
     rel_custom_count = merged_instrs_hist_custom_df["rel_count"].sum()
-    merged_instrs_hist_custom_df["estimated_reduction_rel_scaled"] = (
-        merged_instrs_hist_custom_df["estimated_reduction"] / estimated_total_reduction
-    )
+    merged_instrs_hist_custom_df["estimated_reduction_rel_scaled"] = merged_instrs_hist_custom_df[
+        "estimated_reduction"
+    ] / (estimated_total_reduction if estimated_total_reduction != 0 else 1)
     merged_instrs_hist_custom_df["estimated_reduction_rel"] = (
         merged_instrs_hist_custom_df["estimated_reduction"] / estimated_total_instrs_without_ise
     )
@@ -181,6 +194,8 @@ def check_util(
                 [
                     "instr",
                     "count",
+                    "instructions_per_invocation",
+                    "emitted_instruction_count",
                     "rel_count",
                     "estimated_reduction",
                     "estimated_reduction_rel_scaled",
@@ -318,7 +333,7 @@ def check_util(
     pc_df["func_name"] = pc_df["pc"].apply(helper)
     CUSTOM_ONLY = True
     if CUSTOM_ONLY:
-        pc_df = pc_df[pc_df["instr"].apply(lambda x: x.lower() in ise_instr_names)]
+        pc_df = pc_df[pc_df["instr"].apply(lambda x: x.lower() in physical_ise_names)]
 
     # instrs_per_func = pc_df.groupby("func_name")["instr"].value_counts().to_dict()
     # print("instrs_per_func", instrs_per_func)
@@ -362,7 +377,7 @@ def check_util(
     disass_len = len(disass_df)
     CUSTOM_ONLY = True
     if CUSTOM_ONLY:
-        disass_df = disass_df[disass_df["instr"].apply(lambda x: x.lower() in ise_instr_names)]
+        disass_df = disass_df[disass_df["instr"].apply(lambda x: x.lower() in physical_ise_names)]
 
     static_pc_df = disass_df
     static_pc_df["func_name"] = static_pc_df["pc"].apply(helper)

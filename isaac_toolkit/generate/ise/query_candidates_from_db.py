@@ -140,11 +140,9 @@ def get_update_nodes_query(maxmiso_idx, maxmiso_nodes, factor=1, **scope):
     )
     for key, value in scope.items():
         terms.append(f"n.{properties[key]} = {json.dumps(value)}")
-    return Query(
-        f"""MATCH (n:INSTR) WHERE {' AND '.join(terms)}
+    return Query(f"""MATCH (n:INSTR) WHERE {' AND '.join(terms)}
         SET n.maxmiso_idx = {maxmiso_idx}, n.maxmiso_factor = {factor}, n.maxmiso_size = {len(maxmiso_nodes)}
-        RETURN count(n) AS updated"""
-    )
+        RETURN count(n) AS updated""")
 
 
 def update_partition(session, query, expected):
@@ -164,10 +162,14 @@ def _lightweight_exports(index_files):
 
 def _finish_query(sess, combined_index_file, names_csv, *, lightweight, force):
     """Register selected instructions independently of optional graph renders."""
+    from isaac_toolkit.eval.ise.cost import instructions_per_invocation
+
     names_df = pd.read_csv(names_csv)
     candidates = yaml.safe_load(combined_index_file.read_text())["candidates"]
     sizes = {c["properties"]["InstrName"]: c["properties"]["#Instrs"] for c in candidates}
     names_df["num_fused_instrs"] = names_df["instr"].apply(sizes.__getitem__)
+    costs = {c["properties"]["InstrName"]: instructions_per_invocation(c["properties"]) for c in candidates}
+    names_df["instructions_per_invocation"] = names_df["instr"].map(costs)
     sess.add_artifact(TableArtifact("ise_instrs", names_df, attrs={}), override=force)
 
     if names_df.empty or lightweight:

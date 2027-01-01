@@ -23,6 +23,7 @@ compressed instructions. Runtime operand values are not captured by this trace.
 """
 
 import argparse
+import json
 from pathlib import Path
 import re
 
@@ -39,16 +40,25 @@ def read_trace(trace, disassembly, manifest=None, chunk_size=250000):
         match = re.match(r"^\s*([0-9a-fA-F]+):\s+([0-9a-fA-F]{8})\s+([^\s]+)", line)
         if match:
             address, word, mnemonic = match.groups()
+            if re.fullmatch(r"[0-9a-fA-F]{8}", mnemonic):
+                continue  # objdump data symbol in an executable section
             static[int(address, 16)] = (int(word, 16), mnemonic.lower())
-    entries = CFUEncoder(manifest, allow_new=False).data["instructions"] if manifest else {}
+    if manifest and json.loads(manifest.read_text()).get("policy") == "cfu_sequence":
+        from isaac_toolkit.generate.hardware.cfu_sequence import physical_instructions
+
+        entries = physical_instructions(manifest)
+    else:
+        entries = CFUEncoder(manifest, allow_new=False).data["instructions"] if manifest else {}
     names = {}
     for address, (word, mnemonic) in static.items():
         if word & 0x7F == 0x0B:
             matches = [key for key, entry in entries.items() if word & entry["mask"] == entry["code"]]
             if len(matches) != 1:
                 raise ValueError(f"Unmapped custom instruction at 0x{address:x}")
-            mnemonic = matches[0].split(".")[-1].lower()
+            mnemonic = entries[matches[0]].get("trace_name", matches[0].split(".")[-1]).lower()
         names[address] = mnemonic
+    phase_ids = {entry["function_id"]: entry for entry in entries.values() if "phase" in entry}
+    prepared_operation = None
     parts, previous_cycle = [], -1
     for frame in pd.read_csv(trace, chunksize=chunk_size):
         if list(frame.columns) != ["cycle", "pc", "bytecode"]:
@@ -65,6 +75,15 @@ def read_trace(trace, disassembly, manifest=None, chunk_size=250000):
             raise ValueError("Retirement word/PC differs from firmware disassembly")
         if ((frame["bytecode"] & 3) != 3).any():
             raise ValueError("Compressed retirement trace is not supported")
+        if phase_ids:
+            for word in frame.loc[(frame["bytecode"] & 0x7F) == 0x0B, "bytecode"]:
+                phase = phase_ids[((word >> 25) << 3) | ((word >> 12) & 7)]
+                if phase["phase"] == "prepare":
+                    prepared_operation = phase["logical_operation"]
+                else:
+                    if prepared_operation != phase["logical_operation"]:
+                        raise ValueError("Sequence trace executes without matching preparation")
+                    prepared_operation = None
         frame["instr"] = frame["pc"].map(names)
         frame["size"] = 4
         parts.append(frame)

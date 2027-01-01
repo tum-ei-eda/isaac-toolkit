@@ -66,15 +66,22 @@ def annotate_score(
         costs = []
         util_score = metrics.get("util_score")
         if util_score is not None:
-            assert util_score >= 0
+            if candidate["properties"].get("EncodingPolicy") == "cfu_sequence":
+                if (
+                    metrics.get("instructions_per_invocation") != 2
+                    or metrics.get("util_metric_basis") != "instruction_count_estimate"
+                ):
+                    raise ValueError("Sequence selection requires utilization scores accounting for both instructions")
+                util_score = max(0, util_score)  # Negative savings are a real sequence cost, not a benefit.
+            else:
+                assert util_score >= 0
             util_score = util_score * util_weight
             benefits.append(util_score)
 
-        enc_weight = metrics.get("enc_weight")
-        if enc_weight is not None:
-            assert enc_weight >= 0
-            enc_weight = enc_weight * enc_weight
-            costs.append(enc_weight)
+        encoding_cost = metrics.get("enc_weight")
+        if encoding_cost is not None:
+            assert encoding_cost >= 0
+            costs.append(encoding_cost * enc_weight)
 
         assert len(benefits) > 0
         benefits_sum = sum(benefits)

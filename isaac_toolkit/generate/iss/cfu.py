@@ -34,7 +34,7 @@ CAPACITY = 1024
 MASK = 0xFE00707F
 
 
-def validate_candidate(properties):
+def validate_candidate(properties, max_inputs=2):
     """Validate metadata after all operand/constant transformations."""
     names = properties["OperandNames"]
     dirs = properties["OperandDirs"]
@@ -45,8 +45,8 @@ def validate_candidate(properties):
         raise ValueError("CFU operand metadata lengths disagree")
     if len(set(names)) != len(names):
         raise ValueError("CFU operand names must be unique")
-    if dirs.count("OUT") != 1 or dirs.count("IN") > 2 or any(d not in ("IN", "OUT") for d in dirs):
-        raise ValueError("CFU requires at most two inputs and exactly one output; no tied INOUT operands")
+    if dirs.count("OUT") != 1 or dirs.count("IN") > max_inputs or any(d not in ("IN", "OUT") for d in dirs):
+        raise ValueError(f"CFU requires at most {max_inputs} inputs and exactly one output; no tied INOUT operands")
     if any(k != "REG" for k in kinds) or any(c != "GPR" for c in classes):
         raise ValueError("CFU operands must be GPRs, without encoded immediates")
     if any(w != 5 for w in widths):

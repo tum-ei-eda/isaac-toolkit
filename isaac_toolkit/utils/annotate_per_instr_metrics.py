@@ -22,6 +22,8 @@ import argparse
 import pandas as pd
 import yaml
 
+from isaac_toolkit.eval.ise.cost import execution_cost
+
 
 def annotate_per_instr_metrics(index, report, output=None, inplace=False, multi=False, multi_agg_func="sum"):
     with open(index, "r") as f:
@@ -34,7 +36,11 @@ def annotate_per_instr_metrics(index, report, output=None, inplace=False, multi=
     run_instrs_rel_col = "Run Instructions (rel.)"
     rom_code_rel_col = "ROM code (rel.)"
     has_mem = rom_code_rel_col in report_df.columns
-    report_df["runtime_reduction_rel"] = (report_df[run_instrs_rel_col] * -1) + 1
+    report_df["instruction_reduction_rel"] = 1 - report_df[run_instrs_rel_col]
+    cycle_column = next((name for name in ("Run Cycles (rel.)", "Cycles (rel.)") if name in report_df), None)
+    report_df["runtime_reduction_rel"] = (
+        1 - report_df[cycle_column] if cycle_column else report_df["instruction_reduction_rel"]
+    )
     if has_mem:
         report_df["code_size_reduction_rel"] = (report_df[rom_code_rel_col] * -1) + 1
     if multi:
@@ -49,7 +55,19 @@ def annotate_per_instr_metrics(index, report, output=None, inplace=False, multi=
             # print("metrics", metrics)
             # metrics["runtime_reduction_rel"] = 1 - run_instrs_rel
             # metrics["code_size_reduction_rel"] = 1 - rom_code_rel
-            metrics["multi_runtime_reduction_rel"] = float(candidate_rows["runtime_reduction_rel"].agg(multi_agg_func))
+            metrics.update(execution_cost(candidate["properties"]))
+            metrics["multi_instruction_reduction_rel"] = float(
+                candidate_rows["instruction_reduction_rel"].agg(multi_agg_func)
+            )
+            if cycle_column or candidate["properties"].get("EncodingPolicy") != "cfu_sequence":
+                metrics["multi_runtime_reduction_rel"] = float(
+                    candidate_rows["runtime_reduction_rel"].agg(multi_agg_func)
+                )
+                metrics["runtime_metric_basis"] = "cycles" if cycle_column else "instruction_count_proxy"
+            else:
+                metrics.pop("multi_runtime_reduction_rel", None)
+                metrics.pop("runtime_reduction_rel", None)
+                metrics["runtime_metric_basis"] = "unavailable_without_cycles"
             if has_mem:
                 metrics["multi_code_size_reduction_rel"] = float(
                     candidate_rows["code_size_reduction_rel"].agg(multi_agg_func)
@@ -68,7 +86,15 @@ def annotate_per_instr_metrics(index, report, output=None, inplace=False, multi=
             # print("metrics", metrics)
             # metrics["runtime_reduction_rel"] = 1 - run_instrs_rel
             # metrics["code_size_reduction_rel"] = 1 - rom_code_rel
-            metrics["runtime_reduction_rel"] = float(report_df["runtime_reduction_rel"].iloc[i + 1])
+            metrics.update(execution_cost(candidate["properties"]))
+            metrics["instruction_reduction_rel"] = float(report_df["instruction_reduction_rel"].iloc[i + 1])
+            if cycle_column or candidate["properties"].get("EncodingPolicy") != "cfu_sequence":
+                metrics["runtime_reduction_rel"] = float(report_df["runtime_reduction_rel"].iloc[i + 1])
+                metrics["runtime_metric_basis"] = "cycles" if cycle_column else "instruction_count_proxy"
+            else:
+                metrics.pop("runtime_reduction_rel", None)
+                metrics.pop("multi_runtime_reduction_rel", None)
+                metrics["runtime_metric_basis"] = "unavailable_without_cycles"
             if has_mem:
                 metrics["code_size_reduction_rel"] = float(report_df["code_size_reduction_rel"].iloc[i + 1])
             # print("metrics2", metrics)
