@@ -125,6 +125,36 @@ def test_handle_forwards_cli_options(tmp_path, monkeypatch):
     sess.save.assert_called_once()
 
 
+def test_lightweight_exports_follow_backend_settings(tmp_path):
+    full, light = tmp_path / "full", tmp_path / "light"
+    full.mkdir()
+    light.mkdir()
+    (full / "settings.yml").write_text("write: {lightweight: false}\n")
+    (light / "settings.yml").write_text("write: {lightweight: true}\n")
+    assert not module._lightweight_exports([full / "index.yml"])
+    assert module._lightweight_exports([light / "index.yml"])
+    assert module._lightweight_exports([full / "index.yml", light / "index.yml"])
+
+
+@pytest.mark.parametrize("lightweight,render", [(True, False), (True, True), (False, False), (False, True)])
+def test_finish_query_optional_render(tmp_path, monkeypatch, lightweight, render):
+    session = MagicMock()
+    combine = MagicMock()
+    monkeypatch.setattr(module, "combine_pdfs", combine)
+    index = tmp_path / "combined_index.yml"
+    names = tmp_path / "names.csv"
+    names.write_text("instr\nCUSTOM0\n")
+    index.write_text("candidates:\n- properties: {InstrName: CUSTOM0, '#Instrs': 3}\n"
+                     f"  artifacts: {{io_sub: '{tmp_path / 'io_sub0.pkl'}'}}\n")
+    if render:
+        (tmp_path / "io_sub0.pdf").touch()
+    module._finish_query(session, index, names, lightweight=lightweight, force=False)
+    artifact = session.add_artifact.call_args.args[0]
+    assert artifact.name == "ise_instrs"
+    assert artifact.df["num_fused_instrs"].tolist() == [3]
+    assert combine.call_count == int(render and not lightweight)
+
+
 @pytest.mark.parametrize("receipt,first_id", [("current", 48), ("stale", 92)])
 def test_stage_coverage_skip_is_scoped_to_compilation(tmp_path, monkeypatch, receipt, first_id):
     choices = pd.DataFrame([

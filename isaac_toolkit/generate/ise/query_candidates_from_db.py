@@ -153,6 +153,33 @@ def update_partition(session, query, expected):
         raise BBIdentityError("CDFG nodes changed during partition annotation")
 
 
+def _lightweight_exports(index_files):
+    """Use the backend's effective settings even for mixed or resumed runs."""
+    for index_file in index_files:
+        settings = index_file.parent / "settings.yml"
+        if settings.is_file() and yaml.safe_load(settings.read_text())["write"].get("lightweight"):
+            return True
+    return False
+
+
+def _finish_query(sess, combined_index_file, names_csv, *, lightweight, force):
+    """Register selected instructions independently of optional graph renders."""
+    names_df = pd.read_csv(names_csv)
+    candidates = yaml.safe_load(combined_index_file.read_text())["candidates"]
+    sizes = {c["properties"]["InstrName"]: c["properties"]["#Instrs"] for c in candidates}
+    names_df["num_fused_instrs"] = names_df["instr"].apply(sizes.__getitem__)
+    sess.add_artifact(TableArtifact("ise_instrs", names_df, attrs={}), override=force)
+
+    if names_df.empty or lightweight:
+        return
+    for candidate in candidates:
+        source = candidate.get("artifacts", {}).get("io_sub")
+        if not source or not any(Path(source).with_suffix(ext).is_file() for ext in (".pdf", ".dot")):
+            logger.warning("Skipping combined PDF because a selected candidate has no I/O graph render")
+            return
+    combine_pdfs(combined_index_file, output=combined_index_file.parent / "all_io_subs.pdf")
+
+
 def query_candidates_from_db(
     sess: Session,
     workdir: Optional[Union[str, Path]] = None,
@@ -553,8 +580,9 @@ def query_candidates_from_db(
         if len(index_files) in [2, 3]:
             venn_diagram_file = workdir / "venn.jpg"
             combine_args += ["--venn", venn_diagram_file]
-    sankey_diagram_file = workdir / "sankey.md"
-    combine_args += ["--sankey", sankey_diagram_file]
+    lightweight = _lightweight_exports(index_files)
+    if not lightweight:
+        combine_args += ["--sankey", workdir / "sankey.md"]
     overlaps_file = workdir / "overlaps.csv"
     combine_args += ["--overlaps", overlaps_file]
     # logger.debug("combine_args", combine_args)
@@ -580,25 +608,7 @@ def query_candidates_from_db(
     names_csv = workdir / "names.csv"
     assign_names(combined_index_file, inplace=True, csv=names_csv)
 
-    names_df = pd.read_csv(names_csv)
-    if len(names_df) > 0:
-        pdf_file = workdir / "all_io_subs.pdf"
-        combine_pdfs(combined_index_file, output=pdf_file)
-
-    # Extract names
-    with open(combined_index_file, "r") as f:
-        combined_index_data = yaml.safe_load(f)
-
-    name2num_fused_instrs = {
-        candidate["properties"]["InstrName"]: candidate["properties"]["#Instrs"]
-        for i, candidate in enumerate(combined_index_data["candidates"])
-    }
-    names_df["num_fused_instrs"] = names_df["instr"].apply(lambda x: name2num_fused_instrs[x])
-    # logger.debug("names_df", names_df)
-    # input(">>>")
-    attrs = {}
-    ise_instrs_artifact = TableArtifact("ise_instrs", names_df, attrs=attrs)
-    sess.add_artifact(ise_instrs_artifact, override=force)
+    _finish_query(sess, combined_index_file, names_csv, lightweight=lightweight, force=force)
 
     # gen_dir = Path(gen_dir) if gen_dir is not None else workdir / "gen"
     # gen_dir.mkdir(exist_ok=True)
