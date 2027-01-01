@@ -18,6 +18,7 @@
 #
 
 # import time
+import os
 import sys
 import argparse
 from pathlib import Path
@@ -31,6 +32,22 @@ from isaac_toolkit.logging import get_logger, set_log_level
 from .utils import parse_instr_trace, DEFAULT_CHUNK_SIZE
 
 logger = get_logger()
+
+
+def process_repeated_etiss_trace_df(df, operands: bool = False):
+    """Reuse complete ETISS payloads per chunk. Keep independent operand dictionaries."""
+    ids, rest = pd.factorize(df["rest"], sort=False)
+    if (ids < 0).any() or len(rest) > len(df) // 2 or not len(df):
+        return process_etiss_trace_df(df, operands)
+    # A payload includes instruction, bytecode and all operand text. The PC
+    # can vary independently and must be taken from the original row.
+    decoded = process_etiss_trace_df(pd.DataFrame({"pc": ["0"] * len(rest), "rest": rest}), operands)
+    out = decoded.take(ids).reset_index(drop=True)
+    out.index = df.index
+    out["pc"] = df.pc.apply(lambda x: int(x, 0))
+    if operands:
+        out["operands"] = out.operands.map(dict.copy)
+    return out
 
 
 def process_etiss_trace_df(df, operands: bool = False):
@@ -90,9 +107,14 @@ def load_instr_trace(
     assert input_file.is_file(), f"File not found: {input_file}"
     name = input_file.name
 
+    decoder = process_etiss_trace_df
+    if os.getenv("ISAAC_ETISS_REUSE_PAYLOADS", "1") == "1":
+        decoder = process_repeated_etiss_trace_df
+        if num_workers is None:
+            num_workers = 4
     df = parse_instr_trace(
         input_file,
-        process_etiss_trace_df,
+        decoder,
         num_workers=num_workers,
         progress=progress,
         chunk_size=chunk_size,
