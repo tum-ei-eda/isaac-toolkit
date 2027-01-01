@@ -268,6 +268,13 @@ def query_candidates_from_db(
 
     combined_query_metrics_df = pd.DataFrame()
     imports = verified_imports(sess, label, stage)
+    skipped = set()
+    for artifact in artifacts:
+        if artifact.name == "bb_cdfg_validation" and artifact.attrs.get("label") == label and stage == 32:
+            skipped = {
+                (r.func_name, r.bb_name, r.skipped_compilation)
+                for r in artifact.df.itertuples() if r.status == "outside_stage"
+            }
     receipts_checked = False
     for index, row in choices_df.iterrows():
         # logger.debug("index", index)
@@ -284,6 +291,9 @@ def query_candidates_from_db(
 
         bb_id = block_id(bb_name, row.get("bb_id"))
         context = context_for_choice(imports, row)
+        if (func_name, bb_name, context["compilation_id"]) in skipped:
+            logger.warning("Skipping %s %s outside the validated stage-32 range", func_name, bb_name)
+            continue
 
         memgraph_config = sess.config.memgraph
         memgraph_host = os.environ.get("MEMGRAPH_HOST")
@@ -518,6 +528,8 @@ def query_candidates_from_db(
         query_metrics_df["basic_block"] = bb_name
         combined_query_metrics_df = pd.concat([combined_query_metrics_df, query_metrics_df])
 
+    if skipped and not index_files:
+        raise BBIdentityError("No queryable choices remain after stage-32 coverage checks")
     combined_query_metrics_file = workdir / "combined_query_metrics.csv"
     combined_query_metrics_df.to_csv(combined_query_metrics_file, index=False)
     if new:

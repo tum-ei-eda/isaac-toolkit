@@ -32,6 +32,7 @@ from pathlib import Path
 
 import pandas as pd
 
+from isaac_toolkit.generate.cdfg.provenance import read_lineage, recover_blocks
 from isaac_toolkit.session import Session
 from isaac_toolkit.session.artifact import ArtifactFlag, TableArtifact, filter_artifacts
 from isaac_toolkit.logging import get_logger, set_log_level
@@ -42,23 +43,34 @@ from isaac_toolkit.utils.bb_identity import (
     graph_receipt,
     require_bb_tables,
     command_source,
+    compile_directory,
+    linked_sources,
 )
 
 logger = get_logger()
 
 
-def get_command_for_file(compile_commands_df: pd.DataFrame, file: str):
-    # print("compile_commands_df", compile_commands_df)
-    # print("files", compile_commands_df["file"].unique())
-    matches = compile_commands_df[compile_commands_df["file_resolved"] == file]
-    # print("matches", matches)
-    if len(matches) == 0:
-        matches = compile_commands_df[compile_commands_df["file_name"] == file]
-    assert len(matches) > 0, f"Could not find compile commands for file: {file}"
-    assert len(matches) == 1, f"Too many matches during compile commands lookup for file: {file}"
-    command = matches["command"].values[0]
-    directory = matches["directory"].values[0]
-    return command, directory
+def resolve_choice_source(choice, commands, owners):
+    """Resolve legacy object-derived names without using the caller's working directory."""
+    file = choice["file"]
+    owner = owners.get(choice["func_name"])
+    if not file and not owner:
+        raise BBIdentityError(f"No source file for {choice['func_name']}")
+    path = Path(file or owner)
+    if path.is_absolute():
+        source = str(path.resolve())
+    elif owner and path.name == Path(owner).name:
+        source = owner
+    else:
+        matches = commands.loc[commands["file_name"] == path.name, "file_resolved"]
+        if len(matches) != 1:
+            raise BBIdentityError(f"Expected one compile command for {file!r}, found {len(matches)}")
+        source = matches.iloc[0]
+    if owner and source != owner:
+        raise BBIdentityError(f"Selected source for {choice['func_name']} disagrees with linked object {owner}")
+    if (commands["file_resolved"] == source).sum() != 1:
+        raise BBIdentityError(f"Missing or ambiguous compile command for {source}")
+    return source
 
 
 def generate_memgraph_cdfg_via_compile_commands(
@@ -66,7 +78,10 @@ def generate_memgraph_cdfg_via_compile_commands(
     label: str,
     stage: int = 32,
     force: bool = False,
+    track_provenance: bool = False,
 ):
+    if track_provenance and stage != 32:
+        raise BBIdentityError("Instruction provenance requires stage 32")
     if not label or any(c in label for c in "'\\\n\r"):
         raise BBIdentityError("CDFG label must be nonempty and contain no quotes, backslashes or newlines")
     if isinstance(stage, bool) or not isinstance(stage, int) or stage <= 0:
@@ -87,16 +102,21 @@ def generate_memgraph_cdfg_via_compile_commands(
     receipts = previous[0].df.to_dict("records") if previous else []
     elf_hash = elf_digest(sess)
     require_bb_tables(sess, elf_hash)
+    owners = linked_sources(artifacts)
+    resolved = choices[0].df.copy()
+    resolved["file"] = [resolve_choice_source(r, command_df, owners) for r in resolved.to_dict("records")]
+    if not resolved["file"].equals(choices[0].df["file"]):
+        sess.add_artifact(TableArtifact("choices", resolved, attrs=choices[0].attrs), override=True)
     config = sess.config.memgraph
     host = os.environ.get("MEMGRAPH_HOST") or (config.hostname if config else "localhost")
     port = os.environ.get("MEMGRAPH_PORT") or (config.port if config else 7687)
     driver = GraphDatabase.driver(f"bolt://{host}:{port}", auth=(config.user, config.password) if config else ("", ""))
     try:
-        for source in choices[0].df["file"].unique():
-            if source is None:
-                raise BBIdentityError("Cannot import a choice without its source file")
-            source = str(Path(source).resolve())
-            command, cwd = get_command_for_file(command_df, source)
+        for source in resolved["file"].unique():
+            row = command_df.loc[command_df["file_resolved"] == source].iloc[0]
+            command = row["command"]
+            original_directory = str(Path(row["directory"]).resolve())
+            cwd = compile_directory(row, sess.directory)
             args = shlex.split(command)
             if Path(args[0]).name in ("ccache", "sccache", "env"):
                 raise BBIdentityError("CDFG provenance requires a direct compiler command, without a wrapper")
@@ -148,7 +168,15 @@ def generate_memgraph_cdfg_via_compile_commands(
                         "-mllvm",
                         f"-cdfg-memgraph-port={port}",
                     ]
+                    if track_provenance:
+                        sidecar = Path(temp) / "lineage.jsonl"
+                        cleaned.extend(["-mllvm", f"-cdfg-provenance-file={sidecar}"])
                     subprocess.run(cleaned, check=True, cwd=cwd)
+                    if track_provenance:
+                        records = read_lineage(sidecar)
+                        lineage_path = sess.directory.resolve() / "misc" / f"cdfg-{compilation}.jsonl"
+                        lineage_path.parent.mkdir(exist_ok=True)
+                        shutil.copyfile(sidecar, lineage_path)
                     dependency_text = depfile.read_text().replace("\\\n", "")
                     dependencies = {}
                     for dependency in shlex.split(dependency_text.split(":", 1)[1]):
@@ -197,6 +225,11 @@ def generate_memgraph_cdfg_via_compile_commands(
                             "Invalid/ambiguous CDFG identity. Rebuild and use the updated LLVM compiler."
                         )
                     identities.add(key)
+                if track_provenance:
+                    tables = {a.name: a for a in artifacts if a.flags & ArtifactFlag.TABLE}
+                    recover_blocks(driver, staging, module, source, inventory, records, resolved,
+                                   tables["llvm_bbs_new"].df, tables["disass"].df)
+                    dependencies[str(lineage_path)] = file_digest(lineage_path)
                 with driver.session() as db:
                     invalid = db.run(
                         Query(
@@ -235,9 +268,11 @@ def generate_memgraph_cdfg_via_compile_commands(
                             elf_sha256=elf_hash,
                             compiler=compiler,
                             compiler_sha256=compiler_hash,
-                            directory=str(Path(cwd).resolve()),
+                            directory=original_directory,
+                            replay_directory=cwd,
                             command_sha256=hashlib.sha256(command.encode()).hexdigest(),
                             dependencies_json=json.dumps(dependencies, sort_keys=True),
+                            provenance_file=str(lineage_path) if track_provenance else None,
                             graph_sha256=graph_receipt(driver, staging, module, actual_stage),
                         )
                     )
@@ -292,7 +327,9 @@ def handle(args):
     assert session_dir.is_dir(), f"Session dir does not exist: {session_dir}"
     sess = Session.from_dir(session_dir)
     set_log_level(console_level=args.log, file_level=args.log)
-    generate_memgraph_cdfg_via_compile_commands(sess, label=args.label, stage=args.stage, force=args.force)
+    generate_memgraph_cdfg_via_compile_commands(
+        sess, label=args.label, stage=args.stage, force=args.force, track_provenance=args.track_provenance
+    )
     sess.save()
 
 
@@ -307,7 +344,7 @@ def get_parser():
     parser.add_argument("--force", "-f", action="store_true")
     parser.add_argument("--label", type=str, default=None)
     parser.add_argument("--stage", type=int, default=8)
-    # TODO: !
+    parser.add_argument("--track-provenance", action="store_true", help="Recover late blocks using LLVM stage-32 origins")
     return parser
 
 

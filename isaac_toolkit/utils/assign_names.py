@@ -44,7 +44,7 @@ def assign_names(index, output=None, inplace=False, prefix="CUSTOM", csv=None, p
         new_data = {"instr": new_name, "instr_lower": new_name.lower(), "idx": i, "num_fused_instrs": num_fused_instrs}
         names_data.append(new_data)
 
-    names_df = pd.DataFrame(names_data)
+    names_df = pd.DataFrame(names_data, columns=["instr", "instr_lower", "idx", "num_fused_instrs"])
     # print(names_df)
 
     if csv is not None:

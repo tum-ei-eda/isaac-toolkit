@@ -123,3 +123,26 @@ def test_handle_forwards_cli_options(tmp_path, monkeypatch):
     assert captured['IGNORE_OP_TYPES'] == 'input'
     assert captured['allowed_reg_classes'] == 2
     sess.save.assert_called_once()
+
+
+@pytest.mark.parametrize("receipt,first_id", [("current", 48), ("stale", 92)])
+def test_stage_coverage_skip_is_scoped_to_compilation(tmp_path, monkeypatch, receipt, first_id):
+    choices = pd.DataFrame([
+        dict(func_name="compdecomp", bb_name=f"%bb.{i}", rel_weight=0.1, num_instrs=5)
+        for i in (92, 48)
+    ])
+    report = pd.DataFrame([dict(func_name="compdecomp", bb_name="%bb.92",
+                                status="outside_stage", skipped_compilation=receipt)])
+    sess = SimpleNamespace(artifacts=[
+        module.TableArtifact("choices", choices),
+        module.TableArtifact("bb_cdfg_validation", report, attrs={"label": "demo"}),
+    ], config=SimpleNamespace(memgraph=None))
+    imports = [dict(module_name="module", stage=32, compilation_id="current")]
+    monkeypatch.setattr(module, "verified_imports", lambda *args: imports)
+    monkeypatch.setattr(module, "verify_graph_receipts", lambda *args: None)
+    monkeypatch.setattr(module.GraphDatabase, "driver", MagicMock())
+    resolve = MagicMock(side_effect=RuntimeError("stop at first lookup"))
+    monkeypatch.setattr(module, "resolve_block", resolve)
+    with pytest.raises(RuntimeError, match="stop at first lookup"):
+        module.query_candidates_from_db(sess, workdir=tmp_path, label="demo", stage=32)
+    assert resolve.call_args.args[3] == first_id

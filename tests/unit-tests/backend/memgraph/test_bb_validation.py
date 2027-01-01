@@ -50,10 +50,70 @@ def test_counts_are_checked_in_both_directions_with_combined_tolerance():
     m.enforce_bb_report(report, "warn")
 
 
+def test_unselected_count_mismatches_warn_and_remain_in_report(monkeypatch):
+    warning = MagicMock()
+    monkeypatch.setattr(m.logger, "warning", warning)
+    report = m.compare_bb_counts(elf(14, 36, 25), graph(15, 1, 59), selected=[("f", "%bb.0")])
+    m.enforce_bb_report(report)
+    assert report.status.tolist() == ["tolerated", "mismatch", "mismatch"]
+    assert report.severe.tolist() == [False, False, False]
+    warning.assert_called_once()
+    assert warning.call_args.args[1] == 2
+
+
+def test_selected_count_warning_preserves_structural_checks(monkeypatch):
+    warning = MagicMock()
+    monkeypatch.setattr(m.logger, "warning", warning)
+    options = dict(selected=[("f", "%bb.0")], warn_selected_count_mismatches=True)
+    report = m.compare_bb_counts(elf(23), graph(5), **options)
+    m.enforce_bb_report(report)
+    assert report.status.tolist() == ["mismatch"]
+    assert report.severe.tolist() == [False]
+    warning.assert_called_once()
+    assert "%bb.0" in warning.call_args.args[-1]
+
+    for counts in (graph(0, 10), graph(5, 10) + graph(5)):
+        with pytest.raises(m.BBMismatchError):
+            m.enforce_bb_report(m.compare_bb_counts(elf(23, 10), counts, **options))
+    with pytest.raises(m.BBMismatchError):
+        m.enforce_bb_report(m.compare_bb_counts(elf(23), graph(5), warn_selected_count_mismatches=True))
+
+
 def test_missing_selected_blocks_and_empty_graph_are_errors():
-    report = m.compare_bb_counts(elf(3, 0, 10, 8), graph(0, 0), selected=[("f", "%bb.2")])
+    report = m.compare_bb_counts(elf(3, 0, 10, 8), graph(0, 0), selected=[("f", "%bb.0"), ("f", "%bb.2")])
     assert report.status.tolist() == ["empty_graph", "exact", "missing_graph", "not_exported"]
     assert report.severe.tolist() == [True, False, True, False]
+
+
+def test_empty_graph_without_choices_stays_fatal():
+    with pytest.raises(m.BBMismatchError, match="1 invalid blocks"):
+        m.enforce_bb_report(m.compare_bb_counts(elf(2, 87), graph(0, 88)))
+
+
+def test_unselected_empty_graph_warns_and_skips_weight_write(monkeypatch):
+    blocks = elf(2, 87)
+    blocks["freq"] = 1248
+    blocks["rel_weight"] = 0.1
+    sess = SimpleNamespace(
+        artifacts=[m.TableArtifact("llvm_bbs_new", blocks), m.TableArtifact("choices", blocks.iloc[[1]])],
+        config=SimpleNamespace(memgraph=None),
+        add_artifact=MagicMock(),
+    )
+    monkeypatch.setattr(m, "verified_imports", lambda *a: [dict(module_name="module", stage=32, compilation_id="receipt")])
+    monkeypatch.setattr(m, "verify_graph_receipts", lambda *a: None)
+    monkeypatch.setattr(m.GraphDatabase, "driver", MagicMock())
+    monkeypatch.setattr(m, "graph_bb_counts", lambda *a, **kw: graph(0, 88))
+    annotate = MagicMock()
+    monkeypatch.setattr(m, "anonotate_helper", annotate)
+    warning = MagicMock()
+    monkeypatch.setattr(m.logger, "warning", warning)
+    m.annotate_bb_weights(sess)
+    warning.assert_called_once()
+    annotate.assert_called_once()
+    assert annotate.call_args.args[2] == "%bb.1"
+    report = sess.add_artifact.call_args.args[0].df
+    assert report.status.tolist() == ["empty_graph", "tolerated"]
+    assert not report.severe.any()
 
 
 def test_unmatched_graph_blocks_are_reported_and_selected_missing_elf_fails():
@@ -100,7 +160,8 @@ def test_invalid_options_fail_before_database_access(monkeypatch, options):
     driver.assert_not_called()
 
 
-def test_cold_block_mismatch_stops_all_writes_and_keeps_report(monkeypatch):
+@pytest.mark.parametrize("with_choices", [True, False])
+def test_cold_block_mismatch_stops_all_writes_and_keeps_report(monkeypatch, with_choices):
     monkeypatch.setattr(m, "verified_imports", lambda *a: [dict(module_name="module", stage=32, compilation_id="receipt")])
     monkeypatch.setattr(m, "verify_graph_receipts", lambda *a: None)
     sess = SimpleNamespace(
@@ -108,6 +169,8 @@ def test_cold_block_mismatch_stops_all_writes_and_keeps_report(monkeypatch):
         config=SimpleNamespace(memgraph=None),
         add_artifact=MagicMock(),
     )
+    if with_choices:
+        sess.artifacts.append(m.TableArtifact("choices", elf(10, 100).iloc[[1]]))
     driver = MagicMock()
     monkeypatch.setattr(m.GraphDatabase, "driver", lambda *a, **kw: driver)
     monkeypatch.setattr(m, "graph_bb_counts", lambda *a, **kw: graph(10, 200))
@@ -199,3 +262,45 @@ def test_missing_receipt_rejects_before_any_weights_are_written(monkeypatch):
         m.annotate_bb_weights(sess)
     annotate.assert_not_called()
     driver.close.assert_called_once()
+
+
+@pytest.mark.parametrize("stage,selected,missing,skip", [
+    (32, [0, 2], 2, True),
+    (32, [0, 1], 1, False),
+    (32, [2], 2, False),
+    (8, [0, 2], 2, False),
+])
+def test_stage_coverage_requires_usable_sibling_and_out_of_range_id(stage, selected, missing, skip):
+    blocks = elf(11, 8, 5)
+    choices = blocks.iloc[selected]
+    counts = graph(14, 9, 5)
+    counts.pop(missing)
+    for row in counts:
+        row["graph_stages"] = [stage]
+    report = m.compare_bb_counts(blocks, counts, selected=zip(choices.func_name, choices.bb_name))
+    imports = [dict(module_name="module", stage=stage, compilation_id="receipt")]
+    m.mark_out_of_range_bbs(report, choices, imports, blocks)
+    if skip:
+        m.enforce_bb_report(report)
+        assert report.iloc[missing].status == "outside_stage"
+        assert report.iloc[missing].skipped_compilation == "receipt"
+    else:
+        with pytest.raises(m.BBMismatchError):
+            m.enforce_bb_report(report)
+
+
+def test_weak_definitions_match_only_the_linked_object():
+    copies = [dict(graph(n)[0], source_file=source, graph_modules=[source])
+              for n, source in [(1, "a.c"), (2, "b.c"), (3, "c.c")]]
+    linked = m.compare_bb_counts(elf(2), copies, linked_owners={"f": "b.c"})
+    assert linked.status.tolist() == ["exact"]
+    assert linked.iloc[0].graph_modules == ["b.c"]
+    assert linked.iloc[0].excluded_sources == ["a.c", "c.c"]
+    outside = m.compare_bb_counts(elf(1), copies, linked_owners={"f": "main.c"})
+    assert outside.status.tolist() == ["not_linked"]
+    assert not outside.severe.any()
+    selected = m.compare_bb_counts(elf(1), copies, linked_owners={"f": "main.c"}, selected=[("f", "%bb.0")])
+    assert selected.status.tolist() == ["missing_graph"]
+    assert selected.severe.all()
+    assert m.compare_bb_counts(elf(1), copies).severe.all()
+    assert m.compare_bb_counts(elf(1), copies * 2, linked_owners={"f": "a.c"}).severe.all()

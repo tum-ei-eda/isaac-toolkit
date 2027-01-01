@@ -29,7 +29,7 @@ from isaac_toolkit.session import Session
 from isaac_toolkit.session.artifact import ArtifactFlag, TableArtifact, filter_artifacts
 from isaac_toolkit.logging import get_logger, set_log_level
 from isaac_toolkit.utils.bb_identity import (BBIdentityError, block_id, verified_imports,
-    verify_graph_receipts, resolve_block)
+    verify_graph_receipts, resolve_block, context_for_choice, linked_sources)
 
 logger = get_logger()
 
@@ -61,6 +61,8 @@ def graph_bb_counts(driver, label="default", timeout=120, stage=None, module_nam
                collect(DISTINCT b.module_name) AS graph_modules,
                collect(DISTINCT b.stage) AS graph_stages,
                collect(DISTINCT b.name) AS graph_names,
+               collect(DISTINCT i.origin_bb_id) AS origin_blocks,
+               collect(DISTINCT i.final_position) AS final_positions,
                collect(DISTINCT b.compilation_id) AS graph_compilations,
                collect(DISTINCT id(b)) AS graph_block_ids
     """,
@@ -71,7 +73,10 @@ def graph_bb_counts(driver, label="default", timeout=120, stage=None, module_nam
                 module_name=module_name, compilation_id=compilation_id, func_name=func_name, bb_id=bb_id)]
 
 
-def compare_bb_counts(elf_bbs, graph_counts, *, relative_tolerance=0.10, absolute_tolerance=5, selected=()):
+def compare_bb_counts(
+    elf_bbs, graph_counts, *, relative_tolerance=0.10, absolute_tolerance=5, selected=(),
+    warn_selected_count_mismatches=False, linked_owners=None,
+):
     """Compare block identities and counts; tolerance is abs + rel * ELF count.
 
     Blocks outside the imported compilation units need not exist in Memgraph.
@@ -85,10 +90,19 @@ def compare_bb_counts(elf_bbs, graph_counts, *, relative_tolerance=0.10, absolut
     ):
         raise ValueError("BB count tolerances must be finite and nonnegative")
     selected = set(selected)
+    linked_owners = linked_owners or {}
+    excluded = {}
     graph = {}
     for row in graph_counts:
         fixed_id = block_id(row["bb_name"], row.get("bb_id"))
         key = (row["func_name"], f"%bb.{fixed_id}")
+        # Multiple translation units can emit the same weak definition.
+        # Only the object chosen by the linker owns the ELF profile.
+        owner = linked_owners.get(key[0])
+        source = row.get("source_file")
+        if owner and source and owner != source:
+            excluded.setdefault(key, []).append(source)
+            continue
         if key in graph:
             # Never overwrite a second module/stage with the same function/ID.
             old = graph[key]
@@ -110,10 +124,13 @@ def compare_bb_counts(elf_bbs, graph_counts, *, relative_tolerance=0.10, absolut
         count = db["graph_nodes"] if db else None
         difference = allowance = None
         severe = False
+        # Without a selection, keep the full graph under strict count validation.
+        strict_counts = not selected or key in selected
         if not elf_rows:
             status, severe = "missing_elf", key in selected
         elif db is None:
-            status, severe = ("missing_graph", True) if key in selected else ("not_exported", False)
+            absent = "not_linked" if key in excluded else "not_exported"
+            status, severe = ("missing_graph", True) if key in selected else (absent, False)
         elif len(elf_rows) > 1 or db["graph_blocks"] != 1:
             status, severe = "ambiguous", True
         elif pd.isna(n) or not math.isfinite(n) or n < 0 or n != int(n):
@@ -121,12 +138,15 @@ def compare_bb_counts(elf_bbs, graph_counts, *, relative_tolerance=0.10, absolut
         elif count == 0 and n > 0:
             difference = n
             allowance = absolute_tolerance + relative_tolerance * n
-            status, severe = "empty_graph", True
+            status, severe = "empty_graph", strict_counts
         else:
             difference = abs(count - n)
             allowance = absolute_tolerance + relative_tolerance * n
             status = "exact" if difference == 0 else ("tolerated" if difference <= allowance else "mismatch")
-            severe = status == "mismatch"
+            # Later compiler passes can move instructions between blocks.
+            severe = status == "mismatch" and strict_counts and not (
+                warn_selected_count_mismatches and key in selected
+            )
         rows.append(
             dict(
                 func_name=key[0],
@@ -142,6 +162,10 @@ def compare_bb_counts(elf_bbs, graph_counts, *, relative_tolerance=0.10, absolut
                 graph_modules=db.get("graph_modules", []) if db else [],
                 graph_stages=db.get("graph_stages", []) if db else [],
                 graph_names=db.get("graph_names", []) if db else [],
+                origin_blocks=sorted(db.get("origin_blocks", [])) if db else [],
+                final_positions=sorted(db.get("final_positions", [])) if db else [],
+                linked_source=linked_owners.get(key[0]),
+                excluded_sources=sorted(excluded.get(key, [])),
                 graph_compilations=db.get("graph_compilations", []) if db else [],
                 graph_block_ids=db.get("graph_block_ids", []) if db else [],
             )
@@ -164,8 +188,44 @@ def compare_bb_counts(elf_bbs, graph_counts, *, relative_tolerance=0.10, absolut
             "graph_names",
             "graph_compilations",
             "graph_block_ids",
+            "origin_blocks",
+            "final_positions",
+            "linked_source",
+            "excluded_sources",
         ],
     )
+
+
+def mark_out_of_range_bbs(report, choices, imports, elf_bbs):
+    """Skip only IDs beyond a verified stage-32 function with another usable choice."""
+    missing = report[report["status"] == "missing_graph"]
+    for row in missing.itertuples():
+        elf = elf_bbs[(elf_bbs["func_name"] == row.func_name) & (elf_bbs["bb_name"] == row.bb_name)]
+        n = row.elf_instrs
+        if len(elf) != 1 or pd.isna(n) or not math.isfinite(n) or n <= 0 or n != int(n):
+            continue
+        same_func = report[report["func_name"] == row.func_name]
+        graph = same_func[same_func["graph_blocks"].notna()]
+        usable = graph[graph["selected"] & graph["status"].isin(["exact", "tolerated", "mismatch"])]
+        if usable.empty or block_id(row.bb_name) <= max(map(block_id, graph["bb_name"])):
+            continue
+        selected = choices[choices["func_name"] == row.func_name]
+        contexts = [context_for_choice(imports, choice) for _, choice in selected.iterrows()]
+        if not contexts or any(c != contexts[0] for c in contexts):
+            continue
+        ctx = contexts[0]
+        if ctx["stage"] != 32 or any(
+            r.graph_modules != [ctx["module_name"]] or r.graph_compilations != [ctx["compilation_id"]]
+            or r.graph_stages != [32] for r in graph.itertuples()
+        ):
+            continue
+        report.at[row.Index, "status"] = "outside_stage"
+        report.at[row.Index, "severe"] = False
+        report.at[row.Index, "skipped_compilation"] = ctx["compilation_id"]
+        logger.warning(
+            "Skipping %s %s for annotation and queries. Its fixed ID exceeds the stage-32 range.",
+            row.func_name, row.bb_name,
+        )
 
 
 def enforce_bb_report(report, mismatch_action="error"):
@@ -174,6 +234,26 @@ def enforce_bb_report(report, mismatch_action="error"):
     failures = report.loc[report["severe"].astype(bool)]
     matched = report[report["status"].isin(["exact", "tolerated", "mismatch"])]
     logger.info("ELF/CDFG BB count validation: %s", report["status"].value_counts().to_dict())
+    advisory = report.loc[(report["status"] == "mismatch") & ~report["severe"].astype(bool)]
+    selected = advisory.loc[advisory["selected"].astype(bool)]
+    if not selected.empty:
+        logger.warning(
+            "Selected blocks with ELF/CDFG count mismatches (%d) will use ELF profile weights.\n%s",
+            len(selected),
+            selected[["func_name", "bb_name", "elf_instrs", "graph_nodes"]].head(10).to_string(index=False),
+        )
+    warnings = len(advisory) - len(selected)
+    if warnings:
+        logger.warning(
+            "ELF/CDFG count mismatches in %d unselected blocks. See bb_cdfg_validation for details.",
+            warnings,
+        )
+    skipped = int(((report["status"] == "empty_graph") & ~report["severe"].astype(bool)).sum())
+    if skipped:
+        logger.warning(
+            "Skipping weight annotation for %d unselected blocks with empty CDFGs. See bb_cdfg_validation for details.",
+            skipped,
+        )
     missing_elf = int((report["status"] == "missing_elf").sum())
     if missing_elf:
         logger.warning(
@@ -243,6 +323,8 @@ def annotate_bb_weights(
     absolute_tolerance: float = 5,
     mismatch_action: str = "error",
     stage: int = None,
+    warn_selected_count_mismatches: bool = False,
+    skip_out_of_range_bbs: bool = False,
 ):
     if mismatch_action not in ("error", "warn"):
         raise ValueError("mismatch_action must be 'error' or 'warn'")
@@ -284,13 +366,22 @@ def annotate_bb_weights(
             selected = set(zip(choices[0].df["func_name"], choices[0].df["bb_name"]))
         report = compare_bb_counts(
             llvm_bbs_df,
-            [row for receipt in imports for row in graph_bb_counts(driver, label,
-                stage=int(receipt["stage"]), module_name=receipt["module_name"],
-                compilation_id=receipt["compilation_id"])],
+            [
+                dict(row, source_file=receipt.get("source_file"))
+                for receipt in imports
+                for row in graph_bb_counts(
+                    driver, label, stage=int(receipt["stage"]), module_name=receipt["module_name"],
+                    compilation_id=receipt["compilation_id"],
+                )
+            ],
             selected=selected,
+            linked_owners=linked_sources(artifacts),
+            warn_selected_count_mismatches=warn_selected_count_mismatches,
             relative_tolerance=relative_tolerance,
             absolute_tolerance=absolute_tolerance,
         )
+        if skip_out_of_range_bbs and choices:
+            mark_out_of_range_bbs(report, choices[0].df, imports, llvm_bbs_df)
         sess.add_artifact(
             TableArtifact(
                 "bb_cdfg_validation",
@@ -302,6 +393,7 @@ def annotate_bb_weights(
                     "relative_tolerance": relative_tolerance,
                     "absolute_tolerance": absolute_tolerance,
                     "mismatch_action": mismatch_action,
+                    "warn_selected_count_mismatches": warn_selected_count_mismatches,
                 },
             ),
             override=force,
@@ -361,6 +453,8 @@ def handle(args):
             relative_tolerance=args.relative_tolerance,
             absolute_tolerance=args.absolute_tolerance,
             mismatch_action=args.mismatch_action,
+            warn_selected_count_mismatches=args.warn_selected_count_mismatches,
+            skip_out_of_range_bbs=args.skip_out_of_range_bbs,
             stage=args.stage,
         )
     except BBMismatchError:
@@ -391,6 +485,16 @@ def get_parser():
         type=float,
         default=5,
         help="Additional allowed instruction/node difference (default: 5)",
+    )
+    parser.add_argument(
+        "--skip-out-of-range-bbs",
+        action="store_true",
+        help="Skip selected IDs above the stage-32 function range if other choices in that function are usable.",
+    )
+    parser.add_argument(
+        "--warn-selected-count-mismatches",
+        action="store_true",
+        help="Warn on count differences for selected nonempty graphs while retaining structural validation.",
     )
     parser.add_argument(
         "--mismatch-action",

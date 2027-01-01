@@ -23,6 +23,7 @@ from pathlib import Path
 
 import pandas as pd
 
+from isaac_toolkit.utils.bb_identity import linked_sources
 from isaac_toolkit.session import Session
 from isaac_toolkit.session.artifact import ArtifactFlag, TableArtifact, filter_artifacts
 from isaac_toolkit.logging import get_logger, set_log_level
@@ -31,21 +32,10 @@ logger = get_logger()
 
 
 def file_from_symbol_map(func_name: str, symbol_map_df: pd.DataFrame):
-    # print("func_name", func_name)
-    # print("symbol_map_df", symbol_map_df, symbol_map_df.columns)
-    matches = symbol_map_df[symbol_map_df["symbol"] == func_name]
-    # print("matches", matches)
-    if len(matches) == 0:
+    objects = symbol_map_df.loc[symbol_map_df["symbol"] == func_name, "object_full"].unique()
+    if len(objects) != 1 or not isinstance(objects[0], str):
         return None
-    obj = matches["object_full"].iloc[0]
-    # TODO: resolve relative paths using DWARF?
-    if obj.endswith(".o"):
-        obj = obj[:-2]
-    elif obj.endswith(".obj"):
-        obj = obj[:-4]
-    # print("obj", obj)
-    # input("!")
-    return obj
+    return objects[0].removesuffix(".obj").removesuffix(".o")
 
 
 def lookup_files(file2funcs_df, func_name):
@@ -102,6 +92,7 @@ def choose_bbs(
     symbol_map_artifacts = filter_artifacts(
         artifacts, lambda x: x.flags & ArtifactFlag.TABLE and x.name == "symbol_map"
     )
+    owners = linked_sources(artifacts)
     symbol_map_df = None
     if len(symbol_map_artifacts) > 0:
         assert len(symbol_map_artifacts) == 1
@@ -143,25 +134,12 @@ def choose_bbs(
         func_name = row["func_name"]
         bb_name = row["bb_name"]
         freq = row["freq"]
-        if file2funcs_df is not None:
-            files = lookup_files(file2funcs_df, func_name)
-            if len(files) == 0:
-                logger.info(
-                    "Falling back to symbol_map based file extraction for '%s'",
-                    func_name,
-                )
-                assert symbol_map_df is not None  # TODO: skip if missing
-                file = file_from_symbol_map(func_name, symbol_map_df)
-                if file is None:
-                    logger.info("Fallback failed!")
-                else:
-                    logger.info("Fallback succeeded!")
-                # func not conatined in file2funcs?
-            else:
-                assert len(files) == 1
-                file = files[0]
-        else:
-            file = None
+        files = lookup_files(file2funcs_df, func_name) if file2funcs_df is not None else []
+        file = owners.get(func_name)
+        if file is None and len(files) == 1:
+            file = files[0]
+        elif file is None and symbol_map_df is not None:
+            file = file_from_symbol_map(func_name, symbol_map_df)
         choice = {
             "func_name": func_name,
             "file": file,

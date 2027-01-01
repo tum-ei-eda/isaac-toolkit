@@ -67,6 +67,46 @@ def command_source(row):
     return str((path if path.is_absolute() else Path(row["directory"]) / path).resolve())
 
 
+def compile_directory(row, session_dir):
+    """Use the archived MLIF build tree if the original temporary run expired."""
+    cwd = Path(row["directory"]).resolve()
+    if not cwd.is_dir() and Path(row["file"]).is_absolute():
+        for parent in (cwd, *cwd.parents):
+            if parent.name == "mlif" and parent.parent.parent.name == "runs":
+                archive = Path(session_dir).parent / "run" / "mlif"
+                candidate = archive / cwd.relative_to(parent)
+                if candidate.is_dir():
+                    return str(candidate.resolve())
+    return str(cwd)
+
+
+def linked_sources(artifacts):
+    """Map symbols to unique source files using linker objects and compiler -o paths."""
+    symbols = filter_artifacts(artifacts, lambda a: a.name == "symbol_map" and a.flags & ArtifactFlag.TABLE)
+    commands = filter_artifacts(
+        artifacts, lambda a: a.flags & ArtifactFlag.TABLE and a.attrs.get("kind") == "compile_commands"
+    )
+    if len(symbols) != 1 or len(commands) != 1:
+        return {}
+    outputs = {}
+    for row in commands[0].df.to_dict("records"):
+        args = shlex.split(row["command"])
+        if "-o" not in args or args.index("-o") + 1 >= len(args):
+            continue
+        obj = Path(row["directory"]) / args[args.index("-o") + 1]
+        outputs.setdefault(obj.name, []).append((obj, command_source(row)))
+    owners = {}
+    for name, group in symbols[0].df.groupby("symbol"):
+        objects = group["object_full"].unique()
+        if len(objects) != 1 or not isinstance(objects[0], str):
+            continue
+        obj = Path(objects[0])
+        matches = [source for path, source in outputs.get(obj.name, []) if path.parts[-len(obj.parts):] == obj.parts]
+        if len(matches) == 1:
+            owners[name] = matches[0]
+    return owners
+
+
 def verified_imports(sess, label, stage=None):
     receipts = filter_artifacts(sess.artifacts, lambda a: a.name == "cdfg_imports" and a.flags & ArtifactFlag.TABLE)
     if len(receipts) != 1:
@@ -96,13 +136,19 @@ def verified_imports(sess, label, stage=None):
         matches = [r for r in commands[0].df.to_dict("records") if command_source(r) == row["source_file"]]
         if len(matches) != 1 or hashlib.sha256(matches[0]["command"].encode()).hexdigest() != row["command_sha256"]:
             raise BBIdentityError(f'Compile command changed or is ambiguous for {row["source_file"]}')
-        if str(Path(matches[0]["directory"]).resolve()) != row["directory"]:
+        # Legacy receipts have no replay directory (NaN in mixed tables).
+        replay = row.get("replay_directory")
+        if not isinstance(replay, str):
+            replay = row["directory"]
+        if str(Path(matches[0]["directory"]).resolve()) != row["directory"] or (
+            replay != row["directory"] and compile_directory(matches[0], sess.directory) != replay
+        ):
             raise BBIdentityError(f'Compile directory changed for {row["source_file"]}')
         compiler_arg = shlex.split(matches[0]["command"])[0]
         compiler = Path(compiler_arg)
         if not compiler.is_absolute():
             compiler = (
-                Path(row["directory"]) / compiler
+                Path(replay) / compiler
                 if "/" in compiler_arg
                 else Path(shutil.which(compiler_arg) or compiler_arg)
             )
@@ -205,10 +251,17 @@ def graph_receipt(driver, label, module_name, stage, compilation_id=None):
                 **params,
             )
         ]
+    # Include optional lineage properties only when present, preserving legacy receipts.
+    lineage = ("projected", "origin_blocks", "origin_id", "origin_bb_id", "final_position")
+
+    def identity(row):
+        props = row["props"]
+        values = {k: props.get(k) for k in _IDENTITY_PROPERTIES}
+        values.update({k: props[k] for k in lineage if k in props})
+        return row["id"], sorted(row["labels"]), values
+
     canonical = dict(
-        nodes=sorted(
-            (r["id"], sorted(r["labels"]), {k: r["props"].get(k) for k in _IDENTITY_PROPERTIES}) for r in rows
-        ),
+        nodes=sorted(identity(r) for r in rows),
         edges=sorted(edges, key=lambda r: r["id"]),
     )
     return hashlib.sha256(json.dumps(canonical, sort_keys=True).encode()).hexdigest()
